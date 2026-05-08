@@ -85,6 +85,28 @@ CachedNetworkImage(
 ),
 ```
 
+### With Shimmer Loading Effect
+
+For a more polished loading experience, you can use the [shimmer](https://pub.dev/packages/shimmer) package to create animated shimmer effects:
+
+```dart
+import 'package:shimmer/shimmer.dart';
+
+CachedNetworkImage(
+  imageUrl: 'https://example.com/image.jpg',
+  placeholder: (context, url) => Shimmer.fromColors(
+    baseColor: Colors.grey[300]!,
+    highlightColor: Colors.grey[100]!,
+    child: Container(
+      width: 200,
+      height: 200,
+      color: Colors.white,
+    ),
+  ),
+  errorWidget: (context, url, error) => Icon(Icons.error),
+)
+```
+
 ### Advanced Usage (ImageBuilder)
 
 Use this when you need an `ImageProvider` for things like `DecorationImage`:
