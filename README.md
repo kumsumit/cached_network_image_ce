@@ -49,6 +49,7 @@ We benchmarked the cache metadata operations (checking, writing, and deleting ca
 * **High Performance:** Powered by `hive_ce` for instant cache lookups.
 * **Actively Maintained:** Regular updates, bug fixes, and community-driven roadmap.
 * **True Web Support:** Unlike the original package, CE provides **full, persistent image caching** on the Web via IndexedDB (`hive_ce`), completely avoiding RAM freezes by using native image decoding sizes.
+* **Interceptors:** Full HTTP and cache interceptor chains — add auth headers, inject synthetic responses, or selectively skip caching without forking the package.
 
 ## 📦 Installation
 
@@ -83,28 +84,6 @@ CachedNetworkImage(
       CircularProgressIndicator(value: downloadProgress.progress),
   errorWidget: (context, url, error) => Icon(Icons.error),
 ),
-```
-
-### With Shimmer Loading Effect
-
-For a more polished loading experience, you can use the [shimmer](https://pub.dev/packages/shimmer) package to create animated shimmer effects:
-
-```dart
-import 'package:shimmer/shimmer.dart';
-
-CachedNetworkImage(
-  imageUrl: 'https://example.com/image.jpg',
-  placeholder: (context, url) => Shimmer.fromColors(
-    baseColor: Colors.grey[300]!,
-    highlightColor: Colors.grey[100]!,
-    child: Container(
-      width: 200,
-      height: 200,
-      color: Colors.white,
-    ),
-  ),
-  errorWidget: (context, url, error) => Icon(Icons.error),
-)
 ```
 
 ### Advanced Usage (ImageBuilder)
@@ -166,6 +145,26 @@ On Flutter Web, timeout settings apply when using
 `ImageRenderMethodForWeb.HttpGet`. The `HtmlImage` render method uses the
 browser image pipeline and bypasses the cache manager HTTP path.
 
+### Cache and Metadata Directories
+
+On native IO targets, cached image files and Hive metadata can use separate
+base directories.
+
+```dart
+final cacheManager = DefaultCacheManager(
+  cacheDirectoryProvider: getTemporaryDirectory,
+  metadataDirectoryProvider: getApplicationSupportDirectory,
+);
+```
+
+If `metadataDirectoryProvider` is omitted, metadata stays under the cache
+directory:
+
+```text
+<cacheBase>/cached_network_image_ce/
+<cacheBase>/cached_network_image_ce/hive/
+```
+
 **Web Platform Headers Support:** Custom headers (like `Authorization`) are
 **only supported with `ImageRenderMethodForWeb.HttpGet`**. The default
 `HtmlImage` render method does not support custom headers. If you need to
@@ -182,12 +181,86 @@ CachedNetworkImage(
 Note: Using `HttpGet` on Web disables the browser's default image caching
 mechanisms, so images are cached via the `cache_manager` instead.
 
-### SVG Support
+### HTTP Interceptors
 
-Flutter's built-in image codec doesn't support SVG. When `CachedNetworkImage`
-detects SVG bytes it throws an `UnsupportedImageFormatException`. Use the
-`unsupportedImageBuilder` callback to render them with any SVG package you
-prefer (e.g. [`flutter_svg`](https://pub.dev/packages/flutter_svg)):
+Intercept and modify HTTP requests, responses, and errors before they reach the cache layer.
+Useful for adding auth headers, logging, retrying, or short-circuiting with a synthetic response.
+
+```dart
+import 'package:cached_network_image_ce/cached_network_image.dart';
+
+class AuthInterceptor extends HttpInterceptor {
+  final String token;
+  const AuthInterceptor(this.token);
+
+  @override
+  void onRequest(HttpRequestData request, HttpRequestHandler handler) {
+    request.headers['Authorization'] = 'Bearer $token';
+    handler.next(request); // pass (possibly mutated) request to next interceptor
+  }
+}
+
+final manager = DefaultCacheManager(
+  httpInterceptors: [AuthInterceptor('my-token')],
+);
+```
+
+Each hook must call exactly one of `handler.next`, `handler.resolve`, or `handler.reject`.
+Failing to call any will stall the pipeline permanently.
+
+| Hook | Trigger | Handler methods |
+| :--- | :--- | :--- |
+| `onRequest` | Before HTTP call | `next(request)` · `resolve(response)` · `reject(error)` |
+| `onResponse` | After HTTP response received | `next(response)` · `resolve(response)` · `reject(error)` |
+| `onError` | HTTP call threw | `next(error, st)` · `resolve(response)` · `reject(error)` |
+
+### Cache Interceptors
+
+Intercept cache hit, miss, and store events to control how entries are read from and written to
+the cache index. Only available on native IO targets (Android, iOS, macOS, Linux, Windows) — not
+available on web.
+
+```dart
+import 'package:cached_network_image_ce/cached_network_image.dart';
+
+// Reject storage for specific URLs (e.g. private/sensitive images).
+class PrivateImageInterceptor extends CacheInterceptor {
+  @override
+  void onStore(CacheStoreData data, CacheStoreHandler handler) {
+    if (data.url.contains('/private/')) {
+      handler.reject(); // skip writing to Hive; file is delivered then deleted
+    } else {
+      handler.next(data);
+    }
+  }
+}
+
+final manager = DefaultCacheManager(
+  cacheInterceptors: [PrivateImageInterceptor()],
+);
+```
+
+| Hook | Trigger | Handler methods |
+| :--- | :--- | :--- |
+| `onHit` | Cached entry found and valid | `next(data)` · `resolve(fileInfo)` · `reject` (force re-download) |
+| `onMiss` | No cached entry found | `next(data)` · `resolve(fileInfo)` (skip download entirely) |
+| `onStore` | After download, before writing metadata | `next(data)` · `reject` (skip persisting; cache file deleted) |
+
+When `onStore` rejects, the downloaded file is copied to a system-temp location, the
+cache-directory copy is deleted (no orphan), and the temp copy is yielded to the caller for
+this request only.
+
+### Unsupported Image Formats (SVG, JXL, AVIF, HEIC, ...)
+
+Flutter's built-in image codec can't decode every format — SVG never works
+(it's not a raster format), and some raster formats (JXL, AVIF, HEIC, ...) may
+fail depending on platform/OS codec support. When `CachedNetworkImage` detects
+SVG bytes, or the codec otherwise fails to decode the cached bytes, it throws
+an `UnsupportedImageFormatException` instead of leaving you with an opaque
+decode error. Use the `unsupportedImageBuilder` callback to render the raw
+bytes with a format-specific package of your choice — e.g.
+[`flutter_svg`](https://pub.dev/packages/flutter_svg) for SVG, or
+[`flutter_avif`](https://pub.dev/packages/flutter_avif) for AVIF:
 
 Before using `SvgPicture.memory`, add `flutter_svg` to `pubspec.yaml`
 (`dependencies: flutter_svg: ^2.2.1`) and import
@@ -208,6 +281,20 @@ CachedNetworkImage(
 The image is still downloaded and cached normally — only the **rendering**
 path is different. If `unsupportedImageBuilder` is not set, the error falls
 through to `errorWidget` with an `UnsupportedImageFormatException`.
+
+SVG is detected ahead of time, so its exception carries
+`detectedFormat: 'svg'`. Any other codec decode failure (JXL, AVIF, HEIC, or a
+genuinely corrupt file) is only caught once decoding is actually attempted, so
+`detectedFormat` is `null` in that case — check the bytes yourself (e.g. magic
+numbers) if you need to distinguish which format/decoder to use inside
+`unsupportedImageBuilder`.
+
+**Web caveat:** this whole mechanism requires the raw cached bytes, so it only
+works with `ImageRenderMethodForWeb.HttpGet`. The default `HtmlImage` render
+method hands the URL straight to the browser's native image pipeline and never
+has bytes to inspect, so a decode failure there falls straight through to
+`errorBuilder`/`errorWidget` as a plain error, not an
+`UnsupportedImageFormatException`.
 
 ## ❓ FAQ
 

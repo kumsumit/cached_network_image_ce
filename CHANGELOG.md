@@ -1,3 +1,40 @@
+## [4.10.0] - 2026-07-30
+
+* **Performance:** `DefaultCacheManager` now reuses a single HTTP client across downloads instead of creating and closing one per request, so connections can be kept alive between images.
+* **Fix:** A connection timeout now aborts the in-flight request instead of leaving it running in the background.
+* **Fix:** `dispose()` closes the reused client. Downloads started after disposal create their own client, which is closed once its last response is released.
+* **Behaviour change:** `dispose()` called while a download is in flight now aborts that download; previously each download owned its client and could outlive `dispose()`.
+* **Behaviour change:** An `onResponse` interceptor that replaces the response must not derive the replacement body from the original response's stream — the original body is now canceled as soon as it is replaced, to release its connection.
+
+contributed by [@Chlx42](https://github.com/Chlx42) — thanks! (PR #58)
+
+## [4.9.1] - 2026-07-23
+
+* **Fix:** Codec decode failures (e.g. JXL, or AVIF/HEIC on platforms without native support) now route to `unsupportedImageBuilder` instead of `errorBuilder`. Previously only pre-detected formats (SVG) were routed this way via `UnsupportedImageFormatException`; any other codec decode failure fell through as a generic, untyped error.
+
+## [4.9.0] - 2026-06-19
+
+* **Feature:** Added `metadataDirectoryProvider` to `DefaultCacheManager` so Hive metadata can be stored separately from cached image files on IO platforms.
+* **Fix:** Isolate the orphan-file cleanup sweep per metadata directory, so two `DefaultCacheManager` instances sharing a `cacheDirectoryProvider` but different `metadataDirectoryProvider` no longer delete each other's files. `dispose()` now awaits any in-flight sweep instead of racing it.
+
+## [4.8.0] - 2026-06-16
+
+* **Feature:** Added LRU cache cleanup support to `DefaultCacheManager`.
+  * New `CleanupStrategy` abstraction controls eviction order when the cache exceeds `maxNrOfCacheObjects`.
+  * `TtlCleanupStrategy` — evicts soonest-to-expire entries first. Matches prior behaviour and remains the default.
+  * `LruCleanupStrategy` — evicts least-recently-used entries first, based on a new `touchedAt` timestamp updated on every cache hit.
+  * `CacheEntryMetadata` gains a nullable `touchedAt` field; legacy entries without it fall back to `validTill` via `effectiveTouchedAt`.
+  * Pass a strategy via the new `cleanupStrategy` parameter on `DefaultCacheManager`, or implement `CleanupStrategy` for a custom eviction policy.
+
+## [4.7.0] - 2026-06-10
+
+* **Feature:** Added HTTP and cache interceptor support to `DefaultCacheManager`.
+  * `HttpInterceptor` — intercept, mutate, or short-circuit HTTP requests, responses, and errors before they reach the cache layer.
+  * `CacheInterceptor` — intercept cache hit, miss, and store events. Reject a hit to force re-download; resolve a miss to inject a synthetic file; reject a store to skip writing metadata to Hive.
+  * Pass interceptors via the new `httpInterceptors` and `cacheInterceptors` parameters on `DefaultCacheManager`.
+  * `CacheInterceptor` and its handler types are only available on native IO targets; a no-op stub is exported for web.
+  * Full test coverage for all interceptor chain paths.
+
 ## [4.6.4] - 2026-03-24
 
 * **Fix:** Resolve `HiveError` crashes caused by URL string keys exceeding 255 characters. Long cache keys are now automatically hashed using SHA-256 to remain under Hive's 255-character length limit.

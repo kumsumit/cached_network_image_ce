@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io' as io;
 
+import 'package:cached_network_image_ce/cached_network_image.dart'
+    show LruCleanupStrategy, TtlCleanupStrategy;
 import 'package:cached_network_image_ce/src/cache/default_cache_manager.dart';
 import 'package:cached_network_image_platform_interface_ce/cached_network_image_platform_interface_ce.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +12,8 @@ import 'package:hive_ce/hive.dart';
 import 'package:hive_ce/src/hive_impl.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
+
+import 'support/http_clients.dart';
 
 /// A custom object that forces Hive to write a user-defined typeId into
 /// the box file. When the box is later opened without this adapter
@@ -121,7 +125,107 @@ void main() {
           io.Directory('${customDir.path}/cached_network_image_ce');
       expect(cacheSubDir.existsSync(), isTrue);
 
+      final hiveDir =
+          io.Directory('${customDir.path}/cached_network_image_ce/hive');
+      expect(hiveDir.existsSync(), isTrue);
+
       await manager.emptyCache();
+      await manager.dispose();
+    });
+
+    test('accepts custom metadataDirectoryProvider', () async {
+      final cacheDir =
+          io.Directory.systemTemp.createTempSync('custom_file_cache_dir_');
+      final metadataDir =
+          io.Directory.systemTemp.createTempSync('custom_metadata_dir_');
+      addTearDown(() {
+        try {
+          cacheDir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+        try {
+          metadataDir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => cacheDir,
+        metadataDirectoryProvider: () async => metadataDir,
+      );
+
+      await manager.putFile(
+        'https://example.com/custom-metadata-dir.bin',
+        [1, 2, 3],
+        fileExtension: 'bin',
+      );
+
+      final cached = await manager.getFileFromCache(
+        'https://example.com/custom-metadata-dir.bin',
+      );
+      expect(cached, isNotNull);
+      expect(cached!.file.path, contains(cacheDir.path));
+      expect(cached.file.path, isNot(contains(metadataDir.path)));
+
+      final cacheHiveDir =
+          io.Directory('${cacheDir.path}/cached_network_image_ce/hive');
+      expect(cacheHiveDir.existsSync(), isFalse);
+
+      final metadataHiveDir =
+          io.Directory('${metadataDir.path}/cached_network_image_ce/hive');
+      expect(metadataHiveDir.existsSync(), isTrue);
+
+      await manager.dispose();
+
+      final hive = HiveImpl();
+      final box = await hive.openBox<Map>(
+        'cached_network_image_cache',
+        path: metadataHiveDir.path,
+      );
+      expect(
+        box.get('https://example.com/custom-metadata-dir.bin'),
+        isNotNull,
+      );
+      await box.close();
+      await hive.close();
+    });
+
+    test(
+        'does not invoke cacheDirectoryProvider twice when '
+        'metadataDirectoryProvider is omitted', () async {
+      final providerDirs = <io.Directory>[
+        io.Directory.systemTemp.createTempSync('double_invoke_a_'),
+        io.Directory.systemTemp.createTempSync('double_invoke_b_'),
+      ];
+      addTearDown(() {
+        for (final dir in providerDirs) {
+          try {
+            dir.deleteSync(recursive: true);
+          } on Object catch (_) {}
+        }
+      });
+
+      var callCount = 0;
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => providerDirs[callCount++],
+      );
+
+      await manager.putFile(
+        'https://example.com/double-invoke.bin',
+        [1, 2, 3],
+        fileExtension: 'bin',
+      );
+
+      expect(
+        callCount,
+        1,
+        reason: 'cacheDirectoryProvider must be resolved once and reused '
+            'for metadata when metadataDirectoryProvider is omitted',
+      );
+
+      final hiveDirOnFirstCall = io.Directory(
+        '${providerDirs[0].path}/cached_network_image_ce/hive',
+      );
+      expect(hiveDirOnFirstCall.existsSync(), isTrue);
+
       await manager.dispose();
     });
   });
@@ -703,6 +807,130 @@ void main() {
       await manager2.dispose();
     });
 
+    test('reconciles orphaned cache files with a grace window', () async {
+      final cacheDir =
+          io.Directory.systemTemp.createTempSync('orphan_file_cache_');
+      final metadataDir =
+          io.Directory.systemTemp.createTempSync('orphan_metadata_');
+      addTearDown(() {
+        try {
+          cacheDir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+        try {
+          metadataDir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => cacheDir,
+        metadataDirectoryProvider: () async => metadataDir,
+      );
+
+      const oldUrl = 'https://example.com/orphan-old.bin';
+      const recentUrl = 'https://example.com/orphan-recent.bin';
+      await manager.putFile(oldUrl, [1, 2, 3], fileExtension: 'bin');
+      await manager.putFile(recentUrl, [4, 5, 6], fileExtension: 'bin');
+
+      final oldCached = await manager.getFileFromCache(oldUrl);
+      final recentCached = await manager.getFileFromCache(recentUrl);
+      expect(oldCached, isNotNull);
+      expect(recentCached, isNotNull);
+
+      final oldFile = oldCached!.file as io.File;
+      final recentFile = recentCached!.file as io.File;
+      await manager.dispose();
+
+      await oldFile.setLastModified(
+        DateTime.now().subtract(const Duration(minutes: 10)),
+      );
+      await recentFile.setLastModified(DateTime.now());
+
+      final hiveDir =
+          io.Directory('${metadataDir.path}/cached_network_image_ce/hive');
+      if (hiveDir.existsSync()) {
+        hiveDir.deleteSync(recursive: true);
+      }
+
+      final manager2 = DefaultCacheManager(
+        cacheDirectoryProvider: () async => cacheDir,
+        metadataDirectoryProvider: () async => metadataDir,
+      );
+
+      expect(await manager2.getFileFromCache(oldUrl), isNull);
+      expect(await manager2.getFileFromCache(recentUrl), isNull);
+
+      for (var i = 0; i < 150; i++) {
+        if (!oldFile.existsSync()) break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+
+      expect(oldFile.existsSync(), isFalse);
+      expect(recentFile.existsSync(), isTrue);
+
+      await manager2.dispose();
+    });
+
+    test(
+        'orphan sweep from one metadataDirectoryProvider does not delete '
+        'cache files owned by another sharing the same cacheDirectoryProvider',
+        () async {
+      final sharedCacheDir =
+          io.Directory.systemTemp.createTempSync('shared_cache_dir_');
+      final metadataDirA =
+          io.Directory.systemTemp.createTempSync('isolation_metadata_a_');
+      final metadataDirB =
+          io.Directory.systemTemp.createTempSync('isolation_metadata_b_');
+      addTearDown(() {
+        for (final dir in [sharedCacheDir, metadataDirA, metadataDirB]) {
+          try {
+            dir.deleteSync(recursive: true);
+          } on Object catch (_) {}
+        }
+      });
+
+      final managerA = DefaultCacheManager(
+        cacheDirectoryProvider: () async => sharedCacheDir,
+        metadataDirectoryProvider: () async => metadataDirA,
+      );
+      final managerB = DefaultCacheManager(
+        cacheDirectoryProvider: () async => sharedCacheDir,
+        metadataDirectoryProvider: () async => metadataDirB,
+      );
+
+      const bUrl = 'https://example.com/isolation-b-only.bin';
+      await managerB.putFile(bUrl, [4, 5, 6], fileExtension: 'bin');
+      final bCached = await managerB.getFileFromCache(bUrl);
+      expect(bCached, isNotNull);
+      final bFile = bCached!.file as io.File;
+
+      // Make B's file look old enough to be eligible for orphan deletion
+      // by a sweep that has no knowledge of it.
+      await bFile.setLastModified(
+        DateTime.now().subtract(const Duration(minutes: 10)),
+      );
+
+      await managerA.dispose();
+
+      // A fresh manager A instance: same cacheDirectoryProvider as B, but a
+      // different metadataDirectoryProvider. Its cold-start orphan sweep
+      // must not see (and delete) a file it doesn't own.
+      final managerA2 = DefaultCacheManager(
+        cacheDirectoryProvider: () async => sharedCacheDir,
+        metadataDirectoryProvider: () async => metadataDirA,
+      );
+      await managerA2.getFileFromCache('trigger-init');
+
+      // dispose() awaits the in-flight cleanup sweep, so by the time this
+      // returns the sweep has run to completion; it should find nothing of
+      // B's to delete.
+      await managerA2.dispose();
+
+      expect(bFile.existsSync(), isTrue);
+      expect(await managerB.getFileFromCache(bUrl), isNotNull);
+
+      await managerB.dispose();
+    });
+
     test('recovers when cache files are deleted but Hive metadata remains',
         () async {
       final customDir =
@@ -1189,9 +1417,20 @@ void main() {
 
     test('error on HTTP 404 is propagated to stream (no cached file)',
         () async {
+      var responseBodyCanceled = false;
       manager = DefaultCacheManager(
-        httpClientFactory: () => http_testing.MockClient(
-          (request) async => http.Response('Not Found', 404),
+        httpClientFactory: () => http_testing.MockClient.streaming(
+          (request, bodyStream) async {
+            late final StreamController<List<int>> controller;
+            controller = StreamController<List<int>>(
+              onCancel: () async {
+                responseBodyCanceled = true;
+                await controller.close();
+              },
+            );
+            controller.add([1, 2, 3]);
+            return http.StreamedResponse(controller.stream, 404);
+          },
         ),
       );
 
@@ -1206,6 +1445,7 @@ void main() {
 
       expect(caughtError, isA<HttpExceptionWithStatus>());
       expect((caughtError! as HttpExceptionWithStatus).statusCode, 404);
+      expect(responseBodyCanceled, isTrue);
     });
 
     test('error on HTTP 500 is propagated to stream', () async {
@@ -1530,6 +1770,56 @@ void main() {
       await manager2.emptyCache();
       await manager2.dispose();
     });
+
+    test('dispose waits for an in-flight cleanup sweep to finish', () async {
+      final cacheDir =
+          io.Directory.systemTemp.createTempSync('dispose_race_cache_');
+      addTearDown(() {
+        try {
+          cacheDir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => cacheDir,
+        maxNrOfCacheObjects: 2,
+      );
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      const total = 30;
+      for (var i = 0; i < total; i++) {
+        await manager.putFile(
+          'https://example.com/dispose-race-$i-$now.bin',
+          [i],
+          fileExtension: 'bin',
+          maxAge: const Duration(hours: 1),
+        );
+      }
+      await manager.dispose();
+
+      // Re-initialize — construction triggers an unawaited cleanup sweep
+      // that must trim `total` entries down to maxNrOfCacheObjects.
+      final manager2 = DefaultCacheManager(
+        cacheDirectoryProvider: () async => cacheDir,
+        maxNrOfCacheObjects: 2,
+      );
+      await manager2.getFileFromCache('trigger-init-$now');
+
+      // No delay here: dispose() must itself wait for the cleanup sweep it
+      // kicked off during initialization before returning.
+      await manager2.dispose();
+
+      final hiveDir =
+          io.Directory('${cacheDir.path}/cached_network_image_ce/hive');
+      final hive = HiveImpl();
+      final box = await hive.openBox<Map>(
+        'cached_network_image_cache',
+        path: hiveDir.path,
+      );
+      expect(box.length, lessThanOrEqualTo(2));
+      await box.close();
+      await hive.close();
+    });
   });
 
   // ---- CacheEntryMetadata ----
@@ -1681,34 +1971,85 @@ void main() {
       expect(fileInfos.first.source.name, 'Online');
     });
 
-    test('client is closed even when connectionTimeout fires', () async {
+    test('client remains open after connection timeout until dispose',
+        () async {
       var clientClosed = false;
+      var requestAborted = false;
 
       manager = DefaultCacheManager(
         connectionParameters: ConnectionParameters(
           connectionTimeout: const Duration(milliseconds: 50),
         ),
-        httpClientFactory: () {
-          final inner = http_testing.MockClient.streaming(
-            (request, bodyStream) async {
-              await Future<void>.delayed(const Duration(seconds: 10));
-              return http.StreamedResponse(const Stream.empty(), 200);
-            },
-          );
-          return _TimeoutCloseTrackingClient(inner, onClose: () {
+        httpClientFactory: () => AbortTrackingClient(
+          onAbort: () {
+            requestAborted = true;
+          },
+          onClose: () {
             clientClosed = true;
-          });
-        },
+          },
+        ),
       );
 
+      Object? error;
       try {
         await manager
             .getFileStream('https://example.com/close-test.png')
             .toList();
-      } on Object catch (_) {}
+      } on Object catch (caught) {
+        error = caught;
+      }
 
-      expect(clientClosed, isTrue,
-          reason: 'http.Client must be closed even on timeout');
+      await Future<void>.delayed(Duration.zero);
+      expect(error, isA<TimeoutException>());
+      expect(requestAborted, isTrue);
+      expect(clientClosed, isFalse);
+      await manager.dispose();
+      expect(clientClosed, isTrue);
+    });
+
+    test('connection timeout does not abort response body after headers',
+        () async {
+      var bodyCompleted = false;
+      var abortTriggerCompleted = false;
+      var abortedBeforeBodyCompleted = false;
+
+      manager = DefaultCacheManager(
+        connectionParameters: ConnectionParameters(
+          connectionTimeout: const Duration(milliseconds: 20),
+        ),
+        httpClientFactory: () => http_testing.MockClient.streaming(
+          (request, bodyStream) async {
+            final abortable = request as http.Abortable;
+            unawaited(abortable.abortTrigger!.then((_) {
+              abortTriggerCompleted = true;
+              if (!bodyCompleted) {
+                abortedBeforeBodyCompleted = true;
+              }
+            }));
+
+            final controller = StreamController<List<int>>();
+            unawaited(Future<void>.delayed(
+              const Duration(milliseconds: 50),
+              () async {
+                controller.add([1, 2, 3]);
+                bodyCompleted = true;
+                await controller.close();
+              },
+            ));
+            return http.StreamedResponse(controller.stream, 200);
+          },
+        ),
+      );
+
+      final events = await manager
+          .getFileStream('https://example.com/slow-body.png')
+          .toList();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(events.whereType<FileInfo>(), isNotEmpty);
+      expect(bodyCompleted, isTrue);
+      expect(abortTriggerCompleted, isTrue);
+      expect(abortedBeforeBodyCompleted, isFalse);
     });
   });
 
@@ -1741,23 +2082,327 @@ void main() {
       await manager.dispose();
     });
   });
-}
 
-/// A wrapper around [http.Client] that tracks whether [close] was called.
-class _TimeoutCloseTrackingClient extends http.BaseClient {
-  _TimeoutCloseTrackingClient(this._inner, {required this.onClose});
+  // ---- touchedAt field behavior ----
 
-  final http.Client _inner;
-  final void Function() onClose;
+  group('DefaultCacheManager touchedAt', () {
+    test('putFile creates entry with non-null touchedAt', () async {
+      final dir = io.Directory.systemTemp.createTempSync('touched_put_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
 
-  @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) {
-    return _inner.send(request);
-  }
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+      );
+      const url = 'https://example.com/touch-put.bin';
+      await manager.putFile(url, [1, 2, 3], fileExtension: 'bin');
+      await manager.dispose();
 
-  @override
-  void close() {
-    onClose();
-    _inner.close();
-  }
+      // Read raw Hive entry to inspect touchedAt
+      final hivePath = '${dir.path}/cached_network_image_ce/hive';
+      final hive = HiveImpl();
+      final box =
+          await hive.openBox<Map>('cached_network_image_cache', path: hivePath);
+      final raw = box.get(url);
+      await box.close();
+      await hive.close();
+
+      expect(raw, isNotNull);
+      expect(raw!['touchedAt'], isNotNull);
+    });
+
+    test('getFileFromCache updates touchedAt to a more recent time', () async {
+      final dir = io.Directory.systemTemp.createTempSync('touched_get_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+      );
+      const url = 'https://example.com/touch-get.bin';
+      await manager.putFile(url, [1, 2, 3], fileExtension: 'bin');
+      await manager.dispose();
+
+      // Read initial touchedAt
+      final hivePath = '${dir.path}/cached_network_image_ce/hive';
+      final hive1 = HiveImpl();
+      final box1 = await hive1.openBox<Map>(
+        'cached_network_image_cache',
+        path: hivePath,
+      );
+      final raw1 = box1.get(url);
+      final t0 = raw1!['touchedAt'] as int;
+      await box1.close();
+      await hive1.close();
+
+      // Wait to ensure time advances
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // Access the file — triggers unawaited _touchEntry
+      final manager2 = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+      );
+      await manager2.getFileFromCache(url);
+      // Pump the event loop to let the fire-and-forget write complete
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await manager2.dispose();
+
+      // Read updated touchedAt
+      final hive2 = HiveImpl();
+      final box2 = await hive2.openBox<Map>(
+        'cached_network_image_cache',
+        path: hivePath,
+      );
+      final raw2 = box2.get(url);
+      final t1 = raw2!['touchedAt'] as int;
+      await box2.close();
+      await hive2.close();
+
+      expect(t1, greaterThan(t0));
+    });
+  });
+
+  // ---- LRU / TTL cleanup strategy tests ----
+
+  group('LRU cleanup', () {
+    // Counts cached `.bin` files on disk without going through
+    // getFileFromCache, which would touch entries and disturb the eviction
+    // order being tested.
+    Future<int> countCachedFiles(io.Directory dir) async {
+      final cacheFileDir = io.Directory('${dir.path}/cached_network_image_ce');
+      if (!await cacheFileDir.exists()) return 0;
+      final entries = await cacheFileDir.list().toList();
+      return entries
+          .whereType<io.File>()
+          .where((f) => f.path.endsWith('.bin'))
+          .length;
+    }
+
+    test('LruCleanupStrategy evicts least-recently-accessed entries', () async {
+      final dir = io.Directory.systemTemp.createTempSync('lru_cleanup_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      // Step 1: Add 5 entries with comfortably-future expiry
+      final manager1 = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxNrOfCacheObjects: 2,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      final keys = ['lru-a', 'lru-b', 'lru-c', 'lru-d', 'lru-e'];
+      for (final k in keys) {
+        await manager1.putFile(
+          'https://example.com/$k.bin',
+          [1, 2, 3],
+          key: k,
+          fileExtension: 'bin',
+          maxAge: const Duration(hours: 1),
+        );
+      }
+
+      // Wait to ensure time advances past initial touchedAt values
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // Step 2: Access 'lru-a' and 'lru-c' — update their touchedAt
+      await manager1.getFileFromCache('lru-a');
+      await manager1.getFileFromCache('lru-c');
+
+      // Wait for fire-and-forget _touchEntry writes to complete
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      await manager1.dispose();
+
+      // Step 3: Re-create manager — _doInit triggers _cleanupOldFiles
+      final manager2 = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxNrOfCacheObjects: 2,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+
+      // Trigger init, then poll the filesystem (not getFileFromCache, which
+      // would touch entries) until cleanup reduces the file count to ≤ 2.
+      await manager2.getFileFromCache('__trigger__');
+      for (var i = 0; i < 50; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        if (await countCachedFiles(dir) <= 2) break;
+      }
+
+      // 'lru-a' and 'lru-c' were accessed last — they must survive
+      expect(await manager2.getFileFromCache('lru-a'), isNotNull,
+          reason: 'lru-a was recently accessed and should survive');
+      expect(await manager2.getFileFromCache('lru-c'), isNotNull,
+          reason: 'lru-c was recently accessed and should survive');
+      // b, d, e were not accessed — they should be evicted
+      expect(await manager2.getFileFromCache('lru-b'), isNull,
+          reason: 'lru-b was not accessed and should be evicted');
+      expect(await manager2.getFileFromCache('lru-d'), isNull,
+          reason: 'lru-d was not accessed and should be evicted');
+      expect(await manager2.getFileFromCache('lru-e'), isNull,
+          reason: 'lru-e was not accessed and should be evicted');
+
+      await manager2.emptyCache();
+      await manager2.dispose();
+    });
+
+    test('TtlCleanupStrategy evicts earliest-expiring entries first', () async {
+      final dir = io.Directory.systemTemp.createTempSync('ttl_cleanup_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      // Add 5 entries with different but all-future validTill values.
+      // 'ttl-c' and 'ttl-d' have the longest TTL and should survive.
+      final manager1 = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxNrOfCacheObjects: 2,
+        cleanupStrategy: const TtlCleanupStrategy(),
+      );
+
+      final entries = [
+        ('ttl-a', const Duration(minutes: 10)),
+        ('ttl-b', const Duration(minutes: 20)),
+        ('ttl-c', const Duration(hours: 10)),
+        ('ttl-d', const Duration(hours: 20)),
+        ('ttl-e', const Duration(minutes: 30)),
+      ];
+      for (final (k, age) in entries) {
+        await manager1.putFile(
+          'https://example.com/$k.bin',
+          [1],
+          key: k,
+          fileExtension: 'bin',
+          maxAge: age,
+        );
+      }
+      await manager1.dispose();
+
+      // Re-initialize to trigger cleanup
+      final manager2 = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxNrOfCacheObjects: 2,
+        cleanupStrategy: const TtlCleanupStrategy(),
+      );
+
+      await manager2.getFileFromCache('__trigger__');
+      // Poll the filesystem (not getFileFromCache) until cleanup completes
+      for (var i = 0; i < 50; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        if (await countCachedFiles(dir) <= 2) break;
+      }
+
+      // The 2 longest-lived entries survive
+      expect(await manager2.getFileFromCache('ttl-c'), isNotNull,
+          reason: 'ttl-c has 10h TTL and should survive');
+      expect(await manager2.getFileFromCache('ttl-d'), isNotNull,
+          reason: 'ttl-d has 20h TTL and should survive');
+      // The 3 shortest-lived are evicted first
+      expect(await manager2.getFileFromCache('ttl-a'), isNull,
+          reason: 'ttl-a (10m TTL) should be evicted');
+      expect(await manager2.getFileFromCache('ttl-b'), isNull,
+          reason: 'ttl-b (20m TTL) should be evicted');
+      expect(await manager2.getFileFromCache('ttl-e'), isNull,
+          reason: 'ttl-e (30m TTL) should be evicted');
+
+      await manager2.emptyCache();
+      await manager2.dispose();
+    });
+
+    test(
+        'LRU cleanup falls back to validTill ordering for legacy null-touchedAt entries',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('lru_legacy_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final hivePath = '${dir.path}/cached_network_image_ce/hive';
+      final cacheFileDir = '${dir.path}/cached_network_image_ce';
+
+      // Create cache directory structure
+      await io.Directory(hivePath).create(recursive: true);
+
+      // Inject legacy entries (no touchedAt) directly into Hive.
+      // We use different validTill so the fallback ordering is deterministic.
+      // Keys are short (<255) so _sanitizeBoxKey is a no-op.
+      final legacyEntries = [
+        ('leg-a', DateTime.now().add(const Duration(minutes: 10))),
+        ('leg-b', DateTime.now().add(const Duration(minutes: 20))),
+        ('leg-c', DateTime.now().add(const Duration(hours: 1))),
+        ('leg-d', DateTime.now().add(const Duration(hours: 2))),
+        ('leg-e', DateTime.now().add(const Duration(hours: 3))),
+      ];
+
+      final injectionHive = HiveImpl();
+      final injectionBox = await injectionHive.openBox<Map>(
+        'cached_network_image_cache',
+        path: hivePath,
+      );
+
+      for (final (k, validTill) in legacyEntries) {
+        // Build map without touchedAt (legacy entry)
+        final meta = CacheEntryMetadata(
+          url: 'https://example.com/$k.bin',
+          relativePath: '$k.bin',
+          validTill: validTill,
+        );
+        final map = meta.toMap(); // touchedAt is null so it's omitted
+        await injectionBox.put(k, map);
+
+        // Create a real file on disk so getFileFromCache doesn't report it missing
+        final file = io.File('$cacheFileDir/$k.bin');
+        await file.create(recursive: true);
+        await file.writeAsBytes([1, 2, 3]);
+      }
+
+      await injectionBox.close();
+      await injectionHive.close();
+
+      // Open manager with LRU strategy and maxNrOfCacheObjects: 2
+      // LRU falls back to effectiveTouchedAt = validTill for null-touchedAt entries
+      // so it behaves like TTL: shortest validTill evicted first.
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxNrOfCacheObjects: 2,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+
+      await manager.getFileFromCache('__trigger__');
+      // Poll the filesystem (not getFileFromCache) until cleanup completes
+      for (var i = 0; i < 50; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        if (await countCachedFiles(dir) <= 2) break;
+      }
+
+      // Longest validTill (leg-d, leg-e) survive since effectiveTouchedAt = validTill
+      expect(await manager.getFileFromCache('leg-d'), isNotNull,
+          reason:
+              'leg-d (2h validTill) should survive as most recently "touched"');
+      expect(await manager.getFileFromCache('leg-e'), isNotNull,
+          reason:
+              'leg-e (3h validTill) should survive as most recently "touched"');
+      // Shortest validTill entries are evicted
+      expect(await manager.getFileFromCache('leg-a'), isNull,
+          reason: 'leg-a (10m validTill) should be evicted first');
+      expect(await manager.getFileFromCache('leg-b'), isNull,
+          reason: 'leg-b (20m validTill) should be evicted');
+      expect(await manager.getFileFromCache('leg-c'), isNull,
+          reason: 'leg-c (1h validTill) should be evicted');
+
+      await manager.emptyCache();
+      await manager.dispose();
+    });
+  });
 }

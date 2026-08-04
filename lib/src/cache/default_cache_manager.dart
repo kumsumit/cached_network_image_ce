@@ -17,6 +17,11 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
 import 'cache_entry_metadata.dart';
+import 'cleanup_strategy.dart';
+import 'interceptors/cache_interceptor.dart';
+import 'interceptors/http_interceptor.dart';
+import 'interceptors/interceptor_runner.dart';
+import 'shared_http_client.dart';
 
 export 'cache_entry_metadata.dart';
 
@@ -24,8 +29,9 @@ const _kBoxName = 'cached_network_image_cache';
 const _kDefaultMaxAge = Duration(days: 30);
 const _kDefaultMaxCacheObjects = 200;
 const _kDefaultStalePeriod = Duration(days: 7);
+const _kOrphanFileGracePeriod = Duration(minutes: 5);
 
-const _supportedFileNames = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'tga', 'cur', 'ico'];
+const _supportedFileNames = ['jpg', 'jpeg', 'png', 'tga', 'cur', 'ico'];
 
 /// Sanitizes a key so it doesn't exceed Hive's 255-character limit for string keys.
 String _sanitizeBoxKey(String key) {
@@ -35,7 +41,7 @@ String _sanitizeBoxKey(String key) {
   return '${key.substring(0, 190)}_$hash';
 }
 
-/// Signature for a function that returns the cache base directory.
+/// Signature for a function that returns a cache base directory.
 ///
 /// Defaults to [getTemporaryDirectory] when not specified.
 typedef CacheDirectoryProvider = Future<io.Directory> Function();
@@ -52,15 +58,25 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   ///   Defaults to [getTemporaryDirectory]. Pass [getApplicationSupportDirectory]
   ///   if you need a more persistent location (but note that files may be
   ///   backed up on iOS/Android).
+  /// [metadataDirectoryProvider] allows overriding where Hive metadata is stored.
+  ///   Defaults to [cacheDirectoryProvider] for backwards compatibility.
   DefaultCacheManager({
     this.stalePeriod = _kDefaultStalePeriod,
     this.maxNrOfCacheObjects = _kDefaultMaxCacheObjects,
     this.connectionParameters,
     http.Client Function()? httpClientFactory,
     CacheDirectoryProvider? cacheDirectoryProvider,
-  })  : _httpClientFactory = httpClientFactory ?? http.Client.new,
+    CacheDirectoryProvider? metadataDirectoryProvider,
+    List<HttpInterceptor> httpInterceptors = const [],
+    List<CacheInterceptor> cacheInterceptors = const [],
+    CleanupStrategy? cleanupStrategy,
+  })  : _httpClient = SharedHttpClient(httpClientFactory ?? http.Client.new),
         _cacheDirectoryProvider =
-            cacheDirectoryProvider ?? getTemporaryDirectory;
+            cacheDirectoryProvider ?? getTemporaryDirectory,
+        _metadataDirectoryProvider = metadataDirectoryProvider,
+        _httpInterceptors = httpInterceptors,
+        _cacheInterceptors = cacheInterceptors,
+        _cleanupStrategy = cleanupStrategy ?? const TtlCleanupStrategy();
 
   /// Duration before cached files are considered stale.
   final Duration stalePeriod;
@@ -74,23 +90,38 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   /// wait indefinitely — preserving the existing behaviour.
   final ConnectionParameters? connectionParameters;
 
-  /// Factory for creating HTTP clients (injectable for testing).
-  final http.Client Function() _httpClientFactory;
+  final SharedHttpClient _httpClient;
 
   /// Provider for the base cache directory.
   final CacheDirectoryProvider _cacheDirectoryProvider;
+
+  /// Provider for the base Hive metadata directory.
+  final CacheDirectoryProvider? _metadataDirectoryProvider;
+
+  /// HTTP interceptors that run for every download.
+  final List<HttpInterceptor> _httpInterceptors;
+
+  /// Cache interceptors that run on hit, miss, and store events.
+  final List<CacheInterceptor> _cacheInterceptors;
+
+  /// Strategy that determines the eviction order when the cache is over capacity.
+  final CleanupStrategy _cleanupStrategy;
 
   /// Private Hive instance to avoid conflicts with the host app's global
   /// [Hive] singleton. Each [DefaultCacheManager] gets its own isolated
   /// Hive registry.
   final HiveInterface _hive = HiveImpl();
 
-  LazyBox<Map>? _cacheBox;
+  Box<Map>? _cacheBox;
   String? _cacheDir;
 
   /// Guards [_doInit] so that concurrent callers (e.g. multiple images
   /// loading at the same time on cold start) share the same init future.
   Completer<void>? _initCompleter;
+
+  /// Handle to the background cleanup sweep launched by [_doInit], so
+  /// [dispose] can wait for it instead of racing it.
+  Future<void>? _cleanupFuture;
 
   /// Initialize Hive and open the cache metadata box.
   ///
@@ -123,17 +154,39 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
   Future<void> _doInit() async {
     final dir = await _cacheDirectoryProvider();
-    _cacheDir = path.join(dir.path, 'cached_network_image_ce');
+    final metadataDir = _metadataDirectoryProvider == null
+        ? dir
+        : await _metadataDirectoryProvider!();
+
+    // When a distinct metadataDirectoryProvider is configured, namespace the
+    // cache file directory by that location. Otherwise two DefaultCacheManager
+    // instances could share the same cacheDirectoryProvider while keeping
+    // separate, unaware-of-each-other Hive boxes — each instance's orphan
+    // sweep would then see the other's files as unknown and delete them.
+    final cacheSubDir = _metadataDirectoryProvider == null
+        ? 'cached_network_image_ce'
+        : path.join(
+            'cached_network_image_ce',
+            sha256
+                .convert(utf8.encode(metadataDir.path))
+                .toString()
+                .substring(0, 16),
+          );
+    _cacheDir = path.join(dir.path, cacheSubDir);
     await io.Directory(_cacheDir!).create(recursive: true);
 
-    final hivePath = path.join(_cacheDir!, 'hive');
+    final hivePath = path.join(
+      metadataDir.path,
+      'cached_network_image_ce',
+      'hive',
+    );
     await io.Directory(hivePath).create(recursive: true);
 
     // Open the box with an explicit path on the private Hive instance.
     // This avoids calling Hive.init() which would conflict with the
     // host application's own Hive initialization.
     try {
-      _cacheBox = await _hive.openLazyBox<Map>(_kBoxName, path: hivePath);
+      _cacheBox = await _hive.openBox<Map>(_kBoxName, path: hivePath);
     } on HiveError catch (e) {
       // Box corruption (e.g. "Cannot read, unknown typeId: 121").
       // Since this is a cache, we can safely delete the corrupted box
@@ -143,14 +196,16 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         CacheManagerLogLevel.warning,
       );
       await _safeDeleteBox(_kBoxName, hivePath);
-      _cacheBox = await _hive.openLazyBox<Map>(_kBoxName, path: hivePath);
+      _cacheBox = await _hive.openBox<Map>(_kBoxName, path: hivePath);
 
       // Also remove cached files since their metadata is gone.
       await _deleteCacheFiles();
     }
 
-    // Run cleanup in background
-    unawaited(_cleanupOldFiles());
+    // Run cleanup in background, but keep a handle so dispose() can wait
+    // for it instead of nulling fields out from under it mid-sweep.
+    _cleanupFuture = _cleanupOldFiles();
+    unawaited(_cleanupFuture);
   }
 
   /// Attempts to delete a Hive box from disk, tolerating missing files.
@@ -246,8 +301,20 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     try {
       cachedFile = await getFileFromCache(key);
       if (cachedFile != null) {
-        controller.add(cachedFile);
-        withProgress = false;
+        final isExpired = cachedFile.validTill.isBefore(DateTime.now());
+        final hitOutcome = await runOnHitChain(
+          _cacheInterceptors,
+          CacheHitData(fileInfo: cachedFile, key: key, isExpired: isExpired),
+        );
+        if (hitOutcome is CacheHitReturn) {
+          cachedFile = hitOutcome.fileInfo;
+          controller.add(cachedFile);
+          withProgress = false;
+        } else {
+          // CacheHitRejected — treat as a miss, force re-download.
+          // withProgress stays as-is so progress events fire during re-download.
+          cachedFile = null;
+        }
       }
     } on Object catch (e) {
       cacheLogger.log(
@@ -257,6 +324,18 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     }
 
     if (cachedFile == null || cachedFile.validTill.isBefore(DateTime.now())) {
+      if (cachedFile == null) {
+        // Run onMiss chain — interceptor may provide a synthetic response
+        final syntheticFile = await runOnMissChain(
+          _cacheInterceptors,
+          CacheMissData(key: key, url: url),
+        );
+        if (syntheticFile != null) {
+          controller.add(syntheticFile);
+          await controller.close();
+          return;
+        }
+      }
       try {
         await for (final response
             in _downloadFile(url, key, headers, withProgress)) {
@@ -299,121 +378,215 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       CacheManagerLogLevel.verbose,
     );
 
-    final request = http.Request('GET', Uri.parse(url));
-    if (headers != null) {
-      request.headers.addAll(headers);
+    // Splice 1: run onRequest chain — may mutate url/headers or short-circuit
+    final reqData = HttpRequestData(
+      url: url,
+      headers: Map<String, String>.from(headers ?? {}),
+    );
+    final reqOutcome = await runOnRequestChain(_httpInterceptors, reqData);
+    if (reqOutcome is HttpRequestResolved) {
+      // An interceptor short-circuited: skip client.send() entirely
+      yield* _processResponse(url, key, withProgress, reqOutcome.response);
+      return;
     }
 
-    final client = _httpClientFactory();
+    final proceed = reqOutcome as HttpRequestProceed;
+    SharedHttpClientResponse? clientResponse;
+    http.StreamedResponse? rawResponse;
     try {
-      final connectionTimeout = connectionParameters?.connectionTimeout;
-      final response = connectionTimeout != null
-          ? await client.send(request).timeout(connectionTimeout)
-          : await client.send(request);
+      clientResponse = await _httpClient.send(
+        uri: Uri.parse(proceed.data.url),
+        headers: proceed.data.headers,
+        connectionTimeout: connectionParameters?.connectionTimeout,
+      );
+      final response = clientResponse.response;
+      rawResponse = response;
 
-      if (response.statusCode != 200 && response.statusCode != 202) {
-        throw HttpExceptionWithStatus(
-          response.statusCode,
-          'Invalid statusCode: ${response.statusCode}',
-          uri: Uri.parse(url),
-        );
+      // Splice 2: run onResponse chain — interceptors may replace the response
+      final processedRes = await runOnResponseChain(
+        _httpInterceptors,
+        HttpResponseData(response: response, originalUrl: url),
+      );
+      if (!identical(processedRes.response, response)) {
+        await _cancelResponseStream(response);
+        rawResponse = null;
+      }
+      if (processedRes.response.statusCode != 200 &&
+          processedRes.response.statusCode != 202) {
+        // _processResponse owns cancellation for invalid responses.
+        rawResponse = null;
       }
 
-      final contentLength = response.contentLength;
-      final fileExtension = _getFileExtensionFromUrl(url);
-      final relativePath = _generateRelativePath(key, fileExtension);
-      final filePath = _cacheFilePath(relativePath);
+      // _processResponse reads the stream; client must remain open until done
+      yield* _processResponse(url, key, withProgress, processedRes);
+    } catch (e, st) {
+      final response = rawResponse;
+      if (response != null) {
+        await _cancelResponseStream(response);
+      }
 
-      await _ensureCacheDirectoryExists();
+      // Splice 3: run onError chain for all errors (network, status, stream)
+      final errorOutcome = await runOnErrorChain(_httpInterceptors, e, st);
+      if (errorOutcome is HttpErrorResolved) {
+        yield* _processResponse(url, key, withProgress, errorOutcome.response);
+        return;
+      }
+      final rethrow_ = errorOutcome as HttpErrorRethrow;
+      Error.throwWithStackTrace(rethrow_.error, rethrow_.stackTrace);
+    } finally {
+      clientResponse?.release();
+    }
+  }
 
-      final tempFilePath =
-          '$filePath.${DateTime.now().microsecondsSinceEpoch}.tmp';
-      final tempFile = io.File(tempFilePath);
-      final sink = tempFile.openWrite();
+  Future<void> _cancelResponseStream(http.StreamedResponse response) async {
+    try {
+      final subscription = response.stream.listen(
+        null,
+        onError: (Object _, StackTrace __) {},
+      );
+      await subscription.cancel();
+    } on StateError catch (_) {
+      // A downstream owner may already have consumed the single-subscription
+      // stream. Other cleanup failures should remain visible.
+    }
+  }
 
-      final requestTimeout = connectionParameters?.requestTimeout;
-      final stream = requestTimeout != null
-          ? response.stream.timeout(requestTimeout)
-          : response.stream;
+  /// Processes an [HttpResponseData] into cached [FileResponse] events.
+  ///
+  /// Shared by the normal download path, onRequest-resolve short-circuit,
+  /// and onError-resolve recovery path.
+  Stream<FileResponse> _processResponse(
+    String url,
+    String key,
+    bool withProgress,
+    HttpResponseData resData,
+  ) async* {
+    final response = resData.response;
 
-      var receivedBytes = 0;
-      var movedToFinalPath = false;
-      try {
-        await for (final chunk in stream) {
-          receivedBytes += chunk.length;
-          sink.add(chunk);
-          if (withProgress) {
-            yield DownloadProgress(url, contentLength, receivedBytes);
-          }
+    if (response.statusCode != 200 && response.statusCode != 202) {
+      await _cancelResponseStream(response);
+      throw HttpExceptionWithStatus(
+        response.statusCode,
+        'Invalid statusCode: ${response.statusCode}',
+        uri: Uri.parse(url),
+      );
+    }
+
+    final contentLength = response.contentLength;
+    final fileExtension = _getFileExtensionFromUrl(url);
+    final relativePath = _generateRelativePath(key, fileExtension);
+    final filePath = _cacheFilePath(relativePath);
+
+    await _ensureCacheDirectoryExists();
+
+    final tempFilePath =
+        '$filePath.${DateTime.now().microsecondsSinceEpoch}.tmp';
+    final tempFile = io.File(tempFilePath);
+    final sink = tempFile.openWrite();
+
+    final requestTimeout = connectionParameters?.requestTimeout;
+    final stream = requestTimeout != null
+        ? response.stream.timeout(requestTimeout)
+        : response.stream;
+
+    var receivedBytes = 0;
+    var movedToFinalPath = false;
+    try {
+      await for (final chunk in stream) {
+        receivedBytes += chunk.length;
+        sink.add(chunk);
+        if (withProgress) {
+          yield DownloadProgress(url, contentLength, receivedBytes);
         }
-        await sink.flush();
-        await sink.close();
+      }
+      await sink.flush();
+      await sink.close();
 
-        final finalFile = io.File(filePath);
+      final finalFile = io.File(filePath);
+      try {
+        await tempFile.rename(filePath);
+        movedToFinalPath = true;
+      } on Object catch (_) {
+        io.File? backupFile;
         try {
+          if (await finalFile.exists()) {
+            final backupPath =
+                '$filePath.${DateTime.now().microsecondsSinceEpoch}.bak';
+            backupFile = await finalFile.rename(backupPath);
+          }
+
           await tempFile.rename(filePath);
           movedToFinalPath = true;
         } on Object catch (_) {
-          io.File? backupFile;
-          try {
-            if (await finalFile.exists()) {
-              final backupPath =
-                  '$filePath.${DateTime.now().microsecondsSinceEpoch}.bak';
-              backupFile = await finalFile.rename(backupPath);
-            }
-
-            await tempFile.rename(filePath);
-            movedToFinalPath = true;
-          } on Object catch (_) {
-            if (backupFile != null && await backupFile.exists()) {
-              if (await finalFile.exists()) {
-                await finalFile.delete();
-              }
-              await backupFile.rename(filePath);
-            }
-            rethrow;
-          }
-
           if (backupFile != null && await backupFile.exists()) {
-            try {
-              await backupFile.delete();
-            } on Object catch (e) {
-              cacheLogger.log(
-                'CacheManager: Failed to delete backup file for $filePath with error:\n$e',
-                CacheManagerLogLevel.warning,
-              );
+            if (await finalFile.exists()) {
+              await finalFile.delete();
             }
+            await backupFile.rename(filePath);
           }
+          rethrow;
         }
-      } on Object catch (_) {
-        await sink.close();
-        rethrow;
-      } finally {
-        if (!movedToFinalPath && await tempFile.exists()) {
-          await tempFile.delete();
+
+        if (backupFile != null && await backupFile.exists()) {
+          try {
+            await backupFile.delete();
+          } on Object catch (e) {
+            cacheLogger.log(
+              'CacheManager: Failed to delete backup file for $filePath with error:\n$e',
+              CacheManagerLogLevel.warning,
+            );
+          }
         }
       }
-
-      // Store metadata in Hive
-      final validTill = DateTime.now().add(stalePeriod);
-      final cacheHeaders = response.headers;
-      final eTag = cacheHeaders['etag'];
-
-      await _cacheBox!.put(
-          _sanitizeBoxKey(key),
-          CacheEntryMetadata(
-            url: url,
-            relativePath: relativePath,
-            validTill: validTill,
-            eTag: eTag,
-            length: receivedBytes,
-          ).toMap());
-
-      final localFile = const LocalFileSystem().file(filePath);
-      yield FileInfo(localFile, FileSource.Online, validTill, url);
+    } on Object catch (_) {
+      await sink.close();
+      rethrow;
     } finally {
-      client.close();
+      if (!movedToFinalPath && await tempFile.exists()) {
+        await tempFile.delete();
+      }
     }
+
+    // Store metadata in Hive
+    final validTill = DateTime.now().add(stalePeriod);
+    final cacheHeaders = response.headers;
+    final eTag = cacheHeaders['etag'];
+
+    final metadata = CacheEntryMetadata(
+      url: url,
+      relativePath: relativePath,
+      validTill: validTill,
+      eTag: eTag,
+      length: receivedBytes,
+      touchedAt: DateTime.now(),
+    );
+    final storeOutcome = await runOnStoreChain(
+      _cacheInterceptors,
+      CacheStoreData(
+        url: url,
+        key: key,
+        metadata: metadata,
+        file: io.File(filePath),
+      ),
+    );
+    final String deliveryPath;
+    if (storeOutcome) {
+      await _cacheBox!.put(_sanitizeBoxKey(key), metadata.toMap());
+      deliveryPath = filePath;
+    } else {
+      // Interceptor rejected storage: copy to a temp file for this delivery,
+      // then delete the cache-directory copy so nothing is orphaned there.
+      final tempPath =
+          '${io.Directory.systemTemp.path}/${path.basename(filePath)}'
+          '.${DateTime.now().microsecondsSinceEpoch}.nocache';
+      await io.File(filePath).copy(tempPath);
+      final f = io.File(filePath);
+      if (await f.exists()) await f.delete();
+      deliveryPath = tempPath;
+    }
+
+    final localFile = const LocalFileSystem().file(deliveryPath);
+    yield FileInfo(localFile, FileSource.Online, validTill, url);
   }
 
   @override
@@ -423,7 +596,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   }) async {
     await _ensureInitialized();
 
-    final raw = await _cacheBox!.get(_sanitizeBoxKey(key));
+    final raw = _cacheBox!.get(_sanitizeBoxKey(key));
     if (raw == null) return null;
 
     final metadata = CacheEntryMetadata.fromMap(raw);
@@ -437,8 +610,42 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     }
 
     final localFile = const LocalFileSystem().file(filePath);
+    unawaited(_touchEntry(key));
     return FileInfo(
         localFile, FileSource.Cache, metadata.validTill, metadata.url);
+  }
+
+  /// Updates the [touchedAt] timestamp for [key] in the cache box.
+  ///
+  /// Re-reads the current entry immediately before writing so a concurrent
+  /// update to other fields (e.g. a re-download) isn't clobbered by a touch
+  /// based on stale metadata. Fire-and-forget — callers should wrap with
+  /// [unawaited].
+  Future<void> _touchEntry(String key) async {
+    // Capture _cacheBox before the first await to guard against a concurrent
+    // dispose() nulling the field while this future is suspended.
+    final box = _cacheBox;
+    if (box == null || !box.isOpen) return;
+    final sanitizedKey = _sanitizeBoxKey(key);
+    try {
+      final raw = box.get(sanitizedKey);
+      if (raw == null) return;
+      final current = CacheEntryMetadata.fromMap(raw);
+      final updated = CacheEntryMetadata(
+        url: current.url,
+        relativePath: current.relativePath,
+        validTill: current.validTill,
+        eTag: current.eTag,
+        length: current.length,
+        touchedAt: DateTime.now(),
+      );
+      await box.put(sanitizedKey, updated.toMap());
+    } on Object catch (e) {
+      cacheLogger.log(
+        'CacheManager: Failed to update touchedAt for $key: $e',
+        CacheManagerLogLevel.debug,
+      );
+    }
   }
 
   @override
@@ -462,7 +669,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     await file.writeAsBytes(fileBytes);
 
     final validTill = DateTime.now().add(maxAge);
-    await _cacheBox!.put(
+    _cacheBox!.put(
         _sanitizeBoxKey(key),
         CacheEntryMetadata(
           url: url,
@@ -470,6 +677,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
           validTill: validTill,
           eTag: eTag,
           length: fileBytes.length,
+          touchedAt: DateTime.now(),
         ).toMap());
 
     return const LocalFileSystem().file(filePath);
@@ -479,7 +687,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   Future<void> removeFile(String key) async {
     await _ensureInitialized();
 
-    final raw = await _cacheBox!.get(_sanitizeBoxKey(key));
+    final raw = _cacheBox!.get(_sanitizeBoxKey(key));
     if (raw != null) {
       final metadata = CacheEntryMetadata.fromMap(raw);
       final file = io.File(_cacheFilePath(metadata.relativePath));
@@ -495,8 +703,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     await _ensureInitialized();
 
     // Delete all cached files
-    for (final key in (await _cacheBox!.keys).toList()) {
-      final raw = await _cacheBox!.get(key);
+    for (final key in _cacheBox!.keys.toList()) {
+      final raw = _cacheBox!.get(key);
       if (raw != null) {
         final metadata = CacheEntryMetadata.fromMap(raw);
         final file = io.File(_cacheFilePath(metadata.relativePath));
@@ -520,6 +728,17 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       }
     }
 
+    final inFlightCleanup = _cleanupFuture;
+    if (inFlightCleanup != null) {
+      try {
+        await inFlightCleanup;
+      } on Object catch (_) {
+        // Already logged inside _cleanupOldFiles; ignore here.
+      }
+    }
+
+    _httpClient.dispose();
+
     if (_cacheBox != null && _cacheBox!.isOpen) {
       try {
         await _cacheBox!.close();
@@ -537,20 +756,26 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     _cacheBox = null;
     _cacheDir = null;
     _initCompleter = null;
+    _cleanupFuture = null;
   }
 
   /// Clean up files that haven't been used in a while.
   Future<void> _cleanupOldFiles() async {
     try {
       final now = DateTime.now();
-      final entries = <MapEntry<dynamic, CacheEntryMetadata>>[];
+      final entries = <MapEntry<String, CacheEntryMetadata>>[];
 
-      for (final key in (await _cacheBox!.keys).toList()) {
-        final raw = await _cacheBox!.get(key);
+      for (final key in _cacheBox!.keys.toList()) {
+        final raw = _cacheBox!.get(key);
         if (raw != null) {
-          entries.add(MapEntry(key, CacheEntryMetadata.fromMap(raw)));
+          entries.add(MapEntry(key as String, CacheEntryMetadata.fromMap(raw)));
         }
       }
+
+      await _deleteOrphanedCacheFiles(
+        entries.map((entry) => entry.value.relativePath).toSet(),
+        now,
+      );
 
       // Remove expired entries
       for (final entry in entries) {
@@ -564,14 +789,10 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       }
 
       // If cache is still too large, remove oldest entries
-      if (await _cacheBox!.length > maxNrOfCacheObjects) {
-        final sortedEntries = [];
-        for (final e in entries) {
-          if (await _cacheBox!.containsKey(e.key)) {
-            sortedEntries.add(e);
-          }
-        }
-        sortedEntries.sort((a, b) => a.value.validTill.compareTo(b.value.validTill));
+      if (_cacheBox!.length > maxNrOfCacheObjects) {
+        final sortedEntries = _cleanupStrategy.sortForEviction(
+          entries.where((e) => _cacheBox!.containsKey(e.key)).toList(),
+        );
 
         final toRemove = sortedEntries.length - maxNrOfCacheObjects;
         for (var i = 0; i < toRemove; i++) {
@@ -588,6 +809,33 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         'CacheManager: Error during cleanup: $e',
         CacheManagerLogLevel.warning,
       );
+    }
+  }
+
+  Future<void> _deleteOrphanedCacheFiles(
+    Set<String> knownRelativePaths,
+    DateTime now,
+  ) async {
+    final cacheDir = io.Directory(_cacheDir!);
+    if (!await cacheDir.exists()) return;
+
+    await for (final entity in cacheDir.list()) {
+      if (entity is! io.File) continue;
+
+      final relativePath = path.relative(entity.path, from: _cacheDir!);
+      if (knownRelativePaths.contains(relativePath)) continue;
+
+      try {
+        final stat = await entity.stat();
+        if (now.difference(stat.modified) < _kOrphanFileGracePeriod) continue;
+        await entity.delete();
+      } on Object catch (e) {
+        cacheLogger.log(
+          'CacheManager: Error checking/deleting orphaned file '
+          '${entity.path}: $e',
+          CacheManagerLogLevel.warning,
+        );
+      }
     }
   }
 

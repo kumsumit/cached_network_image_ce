@@ -8,11 +8,11 @@ topics:
   - cache
   - image
   - network-image
-version: 4.6.4
+version: 4.10.0
 
 environment:
-  sdk: ^3.11.0
-  flutter: '>=3.41.0'
+  sdk: ^3.12.0
+  flutter: '>=3.44.0'
 
 dependencies:
   cached_network_image_platform_interface_ce:
@@ -20,15 +20,16 @@ dependencies:
   cached_network_image_web_ce:
     git: https://github.com/kumsumit/cached_network_image_web_ce.git
   crypto: ^3.0.7
-  file: '>=7.0.0 <8.0.0'
+  file: '>=7.0.1 <8.0.0'
   flutter:
     sdk: flutter
   hive_ce: ^2.19.3
   http: ^1.6.0
+  meta: ^1.9.0
   octo_image: ^2.1.0
   path: ^1.9.1
   path_provider:
-   git: https://github.com/kumsumit/path_provider.git
+    git: https://github.com/kumsumit/path_provider.git
 
 dev_dependencies:
   flutter_lints: ^6.0.0
