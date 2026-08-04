@@ -156,7 +156,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     final dir = await _cacheDirectoryProvider();
     final metadataDir = _metadataDirectoryProvider == null
         ? dir
-        : await _metadataDirectoryProvider!();
+        : await _metadataDirectoryProvider();
 
     // When a distinct metadataDirectoryProvider is configured, namespace the
     // cache file directory by that location. Otherwise two DefaultCacheManager
