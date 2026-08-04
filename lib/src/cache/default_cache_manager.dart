@@ -442,7 +442,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     try {
       final subscription = response.stream.listen(
         null,
-        onError: (Object _, StackTrace __) {},
+        onError: (Object _, StackTrace _) {},
       );
       await subscription.cancel();
     } on StateError catch (_) {
